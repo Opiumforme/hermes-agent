@@ -198,8 +198,9 @@ def _unsupported_input(caps: dict[str, Any], media: dict[str, Any], camera_motio
 
 
 def _lossy_control(args: dict[str, Any], caps: dict[str, Any]) -> Optional[str]:
-    """Why a raw control cannot be read exactly, for a model that opted in (``strict_duration`` / ``strict_controls``).
-    Judged before the coercion below, which would round it or read it as omitted and bill a different job."""
+    """Why a raw control cannot be read exactly, for a model that opted in (``strict_duration`` / ``strict_controls`` /
+    ``aspect_ratio_follows_input``). Judged before the coercion below, which would round it or read it as omitted and
+    bill a different job; only an absent (None) control is omitted, never a blank one."""
     if caps.get("strict_duration"):
         try:
             whole_seconds(args.get("duration"))
@@ -208,8 +209,13 @@ def _lossy_control(args: dict[str, Any], caps: dict[str, Any]) -> Optional[str]:
     if caps.get("strict_controls"):
         for name, coerce, kind in (("audio", _coerce_bool, "true or false"), ("upscale", _coerce_bool, "true or false"),
                                    ("seed", _coerce_int, "a whole number")):
-            if args.get(name) not in (None, "") and coerce(args[name]) is None:
+            if args.get(name) is not None and coerce(args[name]) is None:
                 return f"{name} must be {kind}, not {args[name]!r}."
+    for name, on in (("resolution", caps.get("strict_controls")),
+                     ("aspect_ratio", caps.get("strict_controls") or caps.get("aspect_ratio_follows_input"))):
+        value = args.get(name)
+        if on and value is not None and not (isinstance(value, str) and value.strip()):
+            return f"{name} must be one of the listed values, not {value!r}. Omit it for the model's default."
     return None
 
 

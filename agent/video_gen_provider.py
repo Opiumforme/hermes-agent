@@ -72,7 +72,8 @@ class VideoGenProvider(CatalogProviderBase):
         as omitted instead of 16:9, because the model picks the supported ratio closest to the start
         image or source clip. Optional ``strict_duration`` (bool): ``video_generate`` refuses a duration
         :func:`whole_seconds` cannot read exactly, instead of rounding or dropping it. Optional
-        ``strict_controls`` (bool): likewise for an ``audio`` / ``seed`` / ``upscale`` it cannot read."""
+        ``strict_controls`` (bool): likewise for an ``audio`` / ``seed`` / ``upscale`` / ``resolution`` /
+        ``aspect_ratio``. Under any of the three, a blank value is refused: only an absent one is omitted."""
         return {
             "modalities": ["text"], "aspect_ratios": list(COMMON_ASPECT_RATIOS),
             "resolutions": list(COMMON_RESOLUTIONS), "max_duration": 10, "min_duration": 1,
@@ -120,9 +121,9 @@ def _nonblank(value: Any) -> bool:
 
 
 def whole_seconds(value: Any) -> Optional[int]:
-    """A raw ``duration`` read without loss: ``None`` / ``""`` mean omitted; an int, an integral float or an integer
-    string is its value. Anything else (30.9, "4.5", a bool, text) raises ``ValueError`` (model-safe)."""
-    if value is None or value == "":
+    """A raw ``duration`` read without loss: ``None`` means omitted; an int, an integral float or an integer string is
+    its value. Anything else (30.9, "4.5", a blank string, a bool, text) raises ``ValueError`` (model-safe)."""
+    if value is None:
         return None
     if (type(value) is int or (isinstance(value, float) and value.is_integer())
             or (isinstance(value, str) and re.fullmatch(r"\s*[+-]?[0-9]+\s*", value))):

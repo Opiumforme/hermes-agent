@@ -781,7 +781,8 @@ class FALVideoGenProvider(VideoGenProvider):
         except ValueError as exc:
             return _fal_error(str(exc), "invalid_duration", prompt, model=family_id)
         if issue := controls.strict_error(family_id, family, base_modality, prompt=prompt, aspect_ratio=requested_aspect,
-                                          resolution=requested_resolution, negative_prompt=negative_prompt, audio=audio, seed=seed):
+                                          resolution=requested_resolution, negative_prompt=negative_prompt, audio=audio, seed=seed,
+                                          upscale=upscale):
             return _fal_error(issue, "unsupported_setting", prompt, model=family_id)
         supplied = model_options or {}
         kplan, krefusal = kling.plan(family_id, {k: v for k, v in supplied.items() if k in kling.OPTION_KEYS},

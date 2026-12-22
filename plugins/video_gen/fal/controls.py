@@ -64,16 +64,21 @@ def checked_duration(family_id: str, family: dict[str, Any], duration: Any) -> A
 
 
 def strict_error(family_id: str, family: dict[str, Any], modality: str, *, prompt: str, aspect_ratio: str | None,
-                 resolution: str | None, negative_prompt: str | None, audio: bool | None, seed: int | None) -> str | None:
+                 resolution: str | None, negative_prompt: str | None, audio: bool | None, seed: int | None, upscale: bool | None) -> str | None:
     """Why a family that opted in cannot run these settings exactly as given, else None."""
-    if modality == "image" and aspect_ratio and family.get("aspect_follows_input") and "aspect_ratio" in family.get("image_drop_keys", ()):
-        return f"{family_id} follows the start image's framing. Leave aspect_ratio out when passing image_url."
+    if family.get("aspect_follows_input") and aspect_ratio is not None:
+        if modality == "image" and "aspect_ratio" in family.get("image_drop_keys", ()):
+            return f"{family_id} follows the start image's framing. Leave aspect_ratio out when passing image_url."
+        if not str(aspect_ratio).strip():
+            return f"{family_id}: aspect_ratio is blank. Leave it out for the default."
     if not family.get("strict_controls"):
         return None
     limit = family["prompt_limits"][modality]
     for name, value in (("resolution", resolution), ("aspect_ratio", aspect_ratio)):
-        if value and value not in family[f"{name}s"]:
+        if value is not None and value not in family[f"{name}s"]:
             return f"{family_id} takes {name} {', '.join(family[f'{name}s'])}, not {value!r}."
+    if upscale is not None and not isinstance(upscale, bool):
+        return f"{family_id}: upscale must be true or false, not {upscale!r}."
     unsupported = [name for name, given in (("seed", seed is not None), ("negative_prompt", negative_prompt)) if given]
     if unsupported:
         return f"{family_id} does not take {' or '.join(unsupported)}. Leave it out."

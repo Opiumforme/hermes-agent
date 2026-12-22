@@ -19,7 +19,8 @@ PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUl
 
 @pytest.fixture(params=[False, True], ids=["direct", "managed"])
 def call(request, monkeypatch):
-    """``call(**args) -> (result, jobs, uploads)`` through the real handler; only the network edges are faked."""
+    """``call(**args) -> (result, jobs, uploads)`` through the real handler, or straight into the provider with
+    ``provider_only``; only the network edges are faked."""
     jobs, uploads = [], []
     gateway = ManagedToolGatewayConfig(vendor="fal-queue", gateway_origin="https://gw.example", nous_user_token="t",
                                        managed_mode=True) if request.param else None
@@ -34,7 +35,11 @@ def call(request, monkeypatch):
     for route in ("_upload_managed", "_upload_direct"):
         monkeypatch.setattr(f"tools.fal_media_inputs.{route}", lambda *a, **k: uploads.append(a) or IMG)
     monkeypatch.setattr("tools.fal_media_inputs._managed_token", lambda: "t")
-    return lambda **args: (json.loads(tool._handle_video_generate({"prompt": "go", **args})), jobs, uploads)
+
+    def run(provider_only=False, **args):
+        args = {"prompt": "go", **args}
+        return (provider.generate(**args) if provider_only else json.loads(tool._handle_video_generate(args))), jobs, uploads
+    return run
 
 
 @pytest.mark.parametrize(("args", "leaf", "fields"), [
@@ -62,7 +67,7 @@ def test_each_operation_sends_exactly_what_was_asked(call, args, leaf, fields):
 
 @pytest.mark.parametrize("args", [
     {"duration": 3}, {"duration": 31}, {"duration": 30.9}, {"duration": 4.5}, {"duration": "4.5"}, {"duration": True}, {"duration": "ten"},
-    {"duration": " "}, {"duration": [8]}, {"duration": float("nan")}, {"audio": 0}, {"audio": "maybe"}, {"seed": "x"},
+    {"duration": [8]}, {"duration": float("nan")}, {"audio": 0}, {"audio": "maybe"}, {"seed": "x"}, {"resolution": 0}, {"resolution": 1080},
     {"image_url": PNG, "duration": 30.9}, {"reference_image_urls": [PNG], "duration": "4.5"}, {"reference_image_urls": [PNG], "audio": 0},
     {"resolution": "1080p"}, {"aspect_ratio": "3:2"}, {"seed": 7}, {"negative_prompt": "blur"},
     {"audio": False}, {"prompt": "x" * 32001}, {"image_url": IMG, "prompt": "x" * 31965}, {"image_url": IMG, "end_image_url": IMG},
@@ -77,7 +82,19 @@ def test_what_the_endpoint_cannot_honour_never_becomes_a_billed_job(call, args):
     assert jobs == [] and uploads == []
 
 
-@pytest.mark.parametrize(("raw", "sent"), [("8", 8), (" 8 ", 8), (8.0, 8), (None, None), ("", None)])
+@pytest.mark.parametrize("provider_only", [False, True], ids=["tool", "provider"])
+@pytest.mark.parametrize("blank", ["", " \t"], ids=["empty", "whitespace"])
+@pytest.mark.parametrize("name", ["duration", "audio", "resolution", "aspect_ratio", "upscale", "seed"])
+def test_a_blank_setting_is_refused_and_only_an_absent_one_is_omitted(call, name, blank, provider_only):
+    for media in ({}, {"image_url": PNG}, {"reference_image_urls": [PNG]}):
+        result, jobs, uploads = call(provider_only, **media, **{name: blank})
+        assert result.get("error") and not result.get("success"), (media, result)
+        assert jobs == [] and uploads == []
+    result, jobs, _uploads = call(provider_only, **{name: None})
+    assert result["success"] is True and jobs == [("meta/muse-video-2/text-to-video", {"prompt": "go", "resolution": "720p", "aspect_ratio": "16:9"})]
+
+
+@pytest.mark.parametrize(("raw", "sent"), [("8", 8), (" 8 ", 8), (8.0, 8), (None, None)])
 def test_whole_seconds_and_omissions_survive_the_strict_check(call, raw, sent):
     result, jobs, _uploads = call(duration=raw)
     assert result["success"] is True, result
@@ -88,9 +105,11 @@ def test_whole_seconds_and_omissions_survive_the_strict_check(call, raw, sent):
     # An opted-in family whose text endpoint takes a ratio and whose image endpoint only follows the start image.
     (True, {}, {"aspect_ratio": "16:9"}), (True, {"aspect_ratio": "9:16"}, {"aspect_ratio": "9:16"}), (True, {"image_url": IMG}, {}),
     (True, {"image_url": IMG, "aspect_ratio": "16:9"}, None), (True, {"duration": 4.5}, None), (True, {"duration": 40}, None),
+    (True, {"duration": ""}, None), (True, {"aspect_ratio": " "}, None), (True, {"image_url": IMG, "aspect_ratio": ""}, None),
     # The same family without the flags keeps the shipped dropped key, coercion and clamp.
     (False, {"image_url": IMG, "aspect_ratio": "16:9"}, {}), (False, {"duration": 4.5}, {"aspect_ratio": "16:9", "duration": "4"}),
     (False, {"duration": 40}, {"aspect_ratio": "16:9", "duration": "30"}), (False, {"duration": "ten"}, {"aspect_ratio": "16:9"}),
+    (False, dict.fromkeys(("duration", "audio", "resolution", "aspect_ratio", "upscale", "seed"), ""), {"aspect_ratio": "16:9"}),
 ])
 def test_strict_duration_and_followed_framing_are_opt_in_for_any_family(call, monkeypatch, strict, args, expected):
     flags = {"strict_duration": True, "aspect_follows_input": True} if strict else {}
