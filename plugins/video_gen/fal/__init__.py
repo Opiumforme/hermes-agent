@@ -36,8 +36,10 @@ logger = logging.getLogger(__name__)
 # (required by FAL but filled by the managed gateway, which refuses it from callers), end_image (i2v takes an optional `end_image_url`),
 # end_image_key (direct-FAL end-frame key when not `end_image_url`; managed always sends `end_image_url`), text_drop_keys (t2v endpoint
 # rejects), camera_param_key + camera_motions (an optional camera-move enum, sent under that key), aspect_follows_input (an omitted
-# aspect_ratio stays omitted beside a start image or source clip, so the endpoint matches its framing), strict (a setting the endpoint
-# cannot honour is refused by ``controls.strict_error`` instead of clamped or dropped) + prompt_limits (characters per modality).
+# aspect_ratio stays omitted beside a start image or source clip, so the endpoint picks the closest ratio; an explicit one is refused
+# with a start image when ``image_drop_keys`` lists it), strict_duration (whole seconds the endpoint offers, or refused: never rounded
+# or clamped), strict_controls (any other setting the endpoint cannot honour is refused by ``controls.strict_error``, never dropped) +
+# prompt_limits (characters per modality). The three flags are independent.
 # Media inputs (``media_ops``): video_input (edit a source clip via ``video_url``), audio_input (speech-driven avatar via ``audio_url``);
 # upscale=False hides the SeedVR pass for families whose output the managed upscaler can't bound.
 def _family(display: str, speed: str, tier: str, strengths: str, text: Optional[str], image: Optional[str], **caps: Any) -> dict[str, Any]:
@@ -264,8 +266,8 @@ FAL_FAMILIES: dict[str, dict[str, Any]] = {
     # `negative_prompt`, end frame or audio toggle on any endpoint. Reference and source-clip jobs: references.REFERENCE_SPECS.
     "muse-video-2": _family("Muse Video 2 (Meta)", "~60-180s", "premium", "Meta. Dialogue and sound, 4-30s at 720p, clip edits and swaps, mixed references.",
                             "meta/muse-video-2/text-to-video", "meta/muse-video-2/image-to-video", duration_int=True, aspect_ratios=_SIX_ASPECTS,
-                            resolutions=("720p",), durations=(4, 30), audio_native=True, aspect_follows_input=True, strict=True,
-                            prompt_limits={"image": 31964, "text": 32000, "reference": 32000}),
+                            resolutions=("720p",), durations=(4, 30), audio_native=True, aspect_follows_input=True, strict_duration=True,
+                            strict_controls=True, prompt_limits={"image": 31964, "text": 32000, "reference": 32000}),
     # Talking avatar only: image + speech in, no text/image-to-video endpoint. Length follows `duration` (num_frames), not the audio.
     "infinitalk": _family("Infinitalk (talking avatar)", "~60-180s", "cheap", "Lip-synced talking avatar from a face image and a speech clip, 2-28s.",
                           None, None, resolutions=("480p", "720p"), durations=(2, 28), seed=True, upscale=False, audio_input=media_ops.INFINITALK),
@@ -705,6 +707,7 @@ class FALVideoGenProvider(VideoGenProvider):
                     "supports_end_image": _takes_end_image(family, managed=managed),
                     "camera_motions": list(family["camera_motions"] or []), **_reference_capabilities(family_id, family, managed=managed),
                     **({"aspect_ratio_follows_input": True} if family.get("aspect_follows_input") else {}),
+                    **{flag: True for flag in ("strict_duration", "strict_controls") if family.get(flag)},
                     "accepts_local_image_paths": True, **media}  # generate() uploads (managed) or inlines (direct) local files itself
         spans = [m["durations"] for m in FAL_FAMILIES.values() if m["durations"]]
         motions = sorted({m for meta in FAL_FAMILIES.values() for m in meta["camera_motions"] or ()})
@@ -772,7 +775,12 @@ class FALVideoGenProvider(VideoGenProvider):
         follows_input = family.get("aspect_follows_input") and (image_url_norm or refs.get("video"))
         aspect_ratio = aspect_ratio or ("" if follows_input else "16:9")
         base_modality = "reference" if refs else "image" if image_url_norm else "text"
-        if issue := controls.strict_error(family_id, family, base_modality, prompt=prompt, duration=duration, aspect_ratio=requested_aspect,
+        try:
+            takes_refs = refs and family_id in references.REFERENCE_SPECS
+            duration = controls.checked_duration(family_id, references.reference_family(family_id, family) if takes_refs else family, duration)
+        except ValueError as exc:
+            return _fal_error(str(exc), "invalid_duration", prompt, model=family_id)
+        if issue := controls.strict_error(family_id, family, base_modality, prompt=prompt, aspect_ratio=requested_aspect,
                                           resolution=requested_resolution, negative_prompt=negative_prompt, audio=audio, seed=seed):
             return _fal_error(issue, "unsupported_setting", prompt, model=family_id)
         supplied = model_options or {}

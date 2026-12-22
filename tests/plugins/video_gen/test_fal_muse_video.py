@@ -14,6 +14,7 @@ from tools.managed_tool_gateway import ManagedToolGatewayConfig
 
 SCHEMAS = json.loads(Path(__file__).with_name("fal_muse_video_schemas.json").read_text(encoding="utf-8"))["schemas"]
 IMG, VID, AUD = "https://example.org/i.png", "https://example.org/v.mp4", "https://example.org/a.mp3"
+PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 
 @pytest.fixture(params=[False, True], ids=["direct", "managed"])
@@ -60,7 +61,10 @@ def test_each_operation_sends_exactly_what_was_asked(call, args, leaf, fields):
 
 
 @pytest.mark.parametrize("args", [
-    {"duration": 3}, {"duration": 31}, {"resolution": "1080p"}, {"aspect_ratio": "3:2"}, {"seed": 7}, {"negative_prompt": "blur"},
+    {"duration": 3}, {"duration": 31}, {"duration": 30.9}, {"duration": 4.5}, {"duration": "4.5"}, {"duration": True}, {"duration": "ten"},
+    {"duration": " "}, {"duration": [8]}, {"duration": float("nan")}, {"audio": 0}, {"audio": "maybe"}, {"seed": "x"},
+    {"image_url": PNG, "duration": 30.9}, {"reference_image_urls": [PNG], "duration": "4.5"}, {"reference_image_urls": [PNG], "audio": 0},
+    {"resolution": "1080p"}, {"aspect_ratio": "3:2"}, {"seed": 7}, {"negative_prompt": "blur"},
     {"audio": False}, {"prompt": "x" * 32001}, {"image_url": IMG, "prompt": "x" * 31965}, {"image_url": IMG, "end_image_url": IMG},
     {"reference_video_urls": [VID] * 6}, {"reference_image_urls": [IMG] * 21}, {"reference_audio_urls": [AUD] * 6},
     {"reference_video_urls": [VID], "duration": 45}, {"reference_video_urls": [VID], "image_url": IMG},
@@ -71,6 +75,35 @@ def test_what_the_endpoint_cannot_honour_never_becomes_a_billed_job(call, args):
     result, jobs, uploads = call(**args)
     assert result.get("error") and not result.get("success"), result
     assert jobs == [] and uploads == []
+
+
+@pytest.mark.parametrize(("raw", "sent"), [("8", 8), (" 8 ", 8), (8.0, 8), (None, None), ("", None)])
+def test_whole_seconds_and_omissions_survive_the_strict_check(call, raw, sent):
+    result, jobs, _uploads = call(duration=raw)
+    assert result["success"] is True, result
+    assert jobs[0][1].get("duration") == sent
+
+
+@pytest.mark.parametrize(("strict", "args", "expected"), [
+    # An opted-in family whose text endpoint takes a ratio and whose image endpoint only follows the start image.
+    (True, {}, {"aspect_ratio": "16:9"}), (True, {"aspect_ratio": "9:16"}, {"aspect_ratio": "9:16"}), (True, {"image_url": IMG}, {}),
+    (True, {"image_url": IMG, "aspect_ratio": "16:9"}, None), (True, {"duration": 4.5}, None), (True, {"duration": 40}, None),
+    # The same family without the flags keeps the shipped dropped key, coercion and clamp.
+    (False, {"image_url": IMG, "aspect_ratio": "16:9"}, {}), (False, {"duration": 4.5}, {"aspect_ratio": "16:9", "duration": "4"}),
+    (False, {"duration": 40}, {"aspect_ratio": "16:9", "duration": "30"}), (False, {"duration": "ten"}, {"aspect_ratio": "16:9"}),
+])
+def test_strict_duration_and_followed_framing_are_opt_in_for_any_family(call, monkeypatch, strict, args, expected):
+    flags = {"strict_duration": True, "aspect_follows_input": True} if strict else {}
+    monkeypatch.setitem(fal_plugin.FAL_FAMILIES, "fixture", fal_plugin._family(
+        "Fixture", "", "cheap", "", "v/f/text-to-video", "v/f/image-to-video", aspect_ratios=("16:9", "9:16"),
+        image_drop_keys=("aspect_ratio",), durations=(4, 30), audio=True, **flags))
+    monkeypatch.setenv("FAL_VIDEO_MODEL", "fixture")
+    result, jobs, _uploads = call(**args)
+    if expected is None:
+        assert result.get("error") and jobs == []
+        return
+    (_endpoint, body), = jobs
+    assert {k: v for k, v in body.items() if k not in ("prompt", "image_url")} == expected
 
 
 def test_catalog_bounds_are_the_endpoints_own_and_the_schema_says_omitted_framing_follows_the_input(call):

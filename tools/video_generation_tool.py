@@ -25,7 +25,8 @@ from agent.video_gen_provider import (
     check_media_request,
     checked_media_list,
     checked_media_str,
-    error_response)
+    error_response,
+    whole_seconds)
 from tools.registry import registry, tool_error
 from utils.booleans import parse_bool_token
 
@@ -196,6 +197,22 @@ def _unsupported_input(caps: dict[str, Any], media: dict[str, Any], camera_motio
     return None
 
 
+def _lossy_control(args: dict[str, Any], caps: dict[str, Any]) -> Optional[str]:
+    """Why a raw control cannot be read exactly, for a model that opted in (``strict_duration`` / ``strict_controls``).
+    Judged before the coercion below, which would round it or read it as omitted and bill a different job."""
+    if caps.get("strict_duration"):
+        try:
+            whole_seconds(args.get("duration"))
+        except ValueError as exc:
+            return str(exc)
+    if caps.get("strict_controls"):
+        for name, coerce, kind in (("audio", _coerce_bool, "true or false"), ("upscale", _coerce_bool, "true or false"),
+                                   ("seed", _coerce_int, "a whole number")):
+            if args.get(name) not in (None, "") and coerce(args[name]) is None:
+                return f"{name} must be {kind}, not {args[name]!r}."
+    return None
+
+
 def _confine_reference_media(media: dict[str, Any], task_id: Optional[str]) -> Optional[str]:
     """Sandbox confinement for reference videos/audio, in place; returns an error JSON or None. Videos resolve through the
     same guarded reader as images; audio has no sandbox reader, so a local audio path is refused off the local backend."""
@@ -290,7 +307,7 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
     if options_error is not None:
         return tool_error(options_error)
     unsupported = _unsupported_input(caps, media, camera_motion, model_options) if provider is not None and not source_media else None
-    if unsupported:
+    if unsupported := unsupported or _lossy_control(args, caps):
         return tool_error(unsupported)
 
     # Confinement chokepoint (mirrors image_generate): non-local backends hand providers data: URLs.
@@ -580,7 +597,8 @@ def _build_dynamic_video_schema() -> dict[str, Any]:
         properties[key] = param
     if caps.get("aspect_ratio_follows_input"):
         properties["aspect_ratio"].pop("default", None)
-        properties["aspect_ratio"]["description"] = "Output aspect ratio. Omit to match the start image or source clip (otherwise 16:9)."
+        properties["aspect_ratio"]["description"] = (
+            "Output aspect ratio. Omit to use the supported ratio closest to the start image or source clip (16:9 without one).")
     _widen_resolution_for_media(properties["resolution"], caps)
     for flag, key, param in _CAPABILITY_PARAMS:
         if caps.get(flag):

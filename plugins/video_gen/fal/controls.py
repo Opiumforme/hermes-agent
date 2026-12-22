@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent.video_gen_provider import whole_seconds
+
 from . import creative
 
 
@@ -48,22 +50,34 @@ def capabilities(family_id: str) -> dict[str, Any]:
     return caps
 
 
-def strict_error(family_id: str, family: dict[str, Any], modality: str, *, prompt: str, duration: Any, aspect_ratio: str | None,
+def checked_duration(family_id: str, family: dict[str, Any], duration: Any) -> Any:
+    """The duration to run. A ``strict_duration`` family takes only whole seconds its endpoint offers, else ``ValueError``;
+    any other family's value comes back untouched."""
+    if not family.get("strict_duration"):
+        return duration
+    seconds = whole_seconds(duration)
+    choices, (lo, hi) = family.get("duration_enum"), family["durations"]
+    if seconds is not None and not (seconds in choices if choices else lo <= seconds <= hi):
+        offered = f"one of {', '.join(map(str, choices))}" if choices else f"{lo} to {hi}"
+        raise ValueError(f"{family_id} takes a duration of {offered} seconds, not {seconds}.")
+    return seconds
+
+
+def strict_error(family_id: str, family: dict[str, Any], modality: str, *, prompt: str, aspect_ratio: str | None,
                  resolution: str | None, negative_prompt: str | None, audio: bool | None, seed: int | None) -> str | None:
-    """Why a ``strict`` family cannot run these settings exactly as given (None when it can, or the family is not strict)."""
-    if not family.get("strict"):
+    """Why a family that opted in cannot run these settings exactly as given, else None."""
+    if modality == "image" and aspect_ratio and family.get("aspect_follows_input") and "aspect_ratio" in family.get("image_drop_keys", ()):
+        return f"{family_id} follows the start image's framing. Leave aspect_ratio out when passing image_url."
+    if not family.get("strict_controls"):
         return None
-    lo, hi = family["durations"]
     limit = family["prompt_limits"][modality]
-    if duration is not None and (type(duration) is not int or not lo <= duration <= hi):
-        return f"{family_id} takes a whole-second duration from {lo} to {hi}, not {duration!r}."
     for name, value in (("resolution", resolution), ("aspect_ratio", aspect_ratio)):
         if value and value not in family[f"{name}s"]:
             return f"{family_id} takes {name} {', '.join(family[f'{name}s'])}, not {value!r}."
     unsupported = [name for name, given in (("seed", seed is not None), ("negative_prompt", negative_prompt)) if given]
     if unsupported:
         return f"{family_id} does not take {' or '.join(unsupported)}. Leave it out."
-    if audio is False:
+    if audio is not None and audio is not True:
         return f"{family_id} always generates audio and cannot turn it off. Leave audio out."
     if len(prompt) > limit:
         return f"{family_id} takes a prompt of at most {limit} characters here; this one has {len(prompt)}."

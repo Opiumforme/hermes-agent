@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -68,7 +69,10 @@ class VideoGenProvider(CatalogProviderBase):
         count) widens a reference list's bound when ``model_options.elements`` is given (element
         media are named by index into the flat reference lists, so they stay on the guarded path).
         Optional ``aspect_ratio_follows_input`` (bool): an omitted ``aspect_ratio`` reaches ``generate``
-        as omitted instead of 16:9, because the model matches the start image or source clip."""
+        as omitted instead of 16:9, because the model picks the supported ratio closest to the start
+        image or source clip. Optional ``strict_duration`` (bool): ``video_generate`` refuses a duration
+        :func:`whole_seconds` cannot read exactly, instead of rounding or dropping it. Optional
+        ``strict_controls`` (bool): likewise for an ``audio`` / ``seed`` / ``upscale`` it cannot read."""
         return {
             "modalities": ["text"], "aspect_ratios": list(COMMON_ASPECT_RATIOS),
             "resolutions": list(COMMON_RESOLUTIONS), "max_duration": 10, "min_duration": 1,
@@ -113,6 +117,17 @@ def _nonblank(value: Any) -> bool:
     if isinstance(value, str):
         return bool(value.strip())
     return isinstance(value, (list, tuple)) and any(isinstance(v, str) and v.strip() for v in value)
+
+
+def whole_seconds(value: Any) -> Optional[int]:
+    """A raw ``duration`` read without loss: ``None`` / ``""`` mean omitted; an int, an integral float or an integer
+    string is its value. Anything else (30.9, "4.5", a bool, text) raises ``ValueError`` (model-safe)."""
+    if value is None or value == "":
+        return None
+    if (type(value) is int or (isinstance(value, float) and value.is_integer())
+            or (isinstance(value, str) and re.fullmatch(r"\s*[+-]?[0-9]+\s*", value))):
+        return int(value)
+    raise ValueError(f"duration must be a whole number of seconds, not {value!r}. Omit it for the model's default.")
 
 
 def _bounded_int(name: str, value: Any, lo: Optional[int], hi: Optional[int]) -> tuple[Optional[int], Optional[str]]:
