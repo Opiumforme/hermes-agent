@@ -174,8 +174,15 @@ def _resolve_budget_fallback(
                     "— requesting summary...", diagnostic=True,
                 )
             _summary_start = time.time()
+            _pre_summary_len = len(messages)
             try:
+                from agent.interrupt_control import note_model_dispatch, note_model_response
+                # The summary request carries ``messages`` (including any staged steer) directly through
+                # ``_interruptible_api_call`` without ``perform_api_call``: close staging before dispatch.
+                note_model_dispatch(agent)
                 final_response = agent._handle_max_iterations(messages, api_call_count)
+                if len(messages) > _pre_summary_len and messages[-1].get("role") == "assistant":
+                    note_model_response(agent)
             except InterruptedError:
                 # The turn ends interrupted, so the pending interrupt message is returned
                 # for requeue instead of being cleared behind a fallback summary. A redirect

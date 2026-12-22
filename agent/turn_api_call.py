@@ -135,8 +135,8 @@ def perform_api_call(
     with _bracket:
         if _model_request_active is not None:
             _model_request_active.set()
-    # Past here the request may reach the provider: no steer row it carries can be handed back.
-    note_model_dispatch(agent)
+        # Past here the request may reach the provider: no steer row it carries can be handed back.
+        note_model_dispatch(agent)
     _call_start = time.monotonic()
     try:
         response = run_llm_execution_middleware(

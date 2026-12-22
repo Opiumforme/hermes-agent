@@ -100,19 +100,8 @@ def reconcile_steer_tickets(agent: Any) -> dict:
     boundary's evidence, ``note_model_response``; not a claim the model acted on it),
     ``needs_confirmation`` when it was sent and no response came back, ``unknown`` when a drain took it
     with no evidence recorded. Only ``pending`` is ever re-run."""
-    from agent.interrupt_control import _ic_lock, _steer_fates, _steer_parts
-
-    states = {}
-    with _ic_lock(agent, "_pending_steer_lock"):
-        for part in _steer_parts(agent):
-            if part.ticket is not None:
-                states[part.ticket] = STEER_PENDING
-        fates = dict(_steer_fates(agent))
-    evidence = getattr(agent, "steer_evidence", None)
-    for ticket, delivered in fates.items():
-        if delivered and ticket not in states:
-            states[ticket] = (evidence(ticket) if callable(evidence) else None) or STEER_UNKNOWN
-    return states
+    from agent.interrupt_control import reconcile_steer_tickets as _reconcile_steer_tickets
+    return _reconcile_steer_tickets(agent)
 
 
 _RECONCILE_FAILED = None

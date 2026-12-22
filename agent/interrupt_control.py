@@ -142,7 +142,7 @@ def _fence_cancel_before_commit(fence, *, when_in_flight: bool, failure_log: str
 
 def _ic_lock(agent, attr: str):
     """``with`` the lock stored at ``attr`` when present; __init__-less test stubs run unlocked."""
-    lock = getattr(agent, attr, None)
+    lock = vars(agent).get(attr)
     return contextlib.nullcontext() if lock is None else lock
 
 
@@ -192,35 +192,74 @@ def _redirect_text(parts: list[SteerPart]) -> Optional[str]:
 
 
 def _steer_fates(agent) -> dict:
-    """``{ticket: consumed}`` for steers outside the steer buffer. False while a redirect is pending
-    or dropped unread, True once a drain took it. ``withdraw_steer`` reads each one once."""
+    """``{ticket: False | "sent" | "unconfirmed" | "answered"}`` for steers outside the steer buffer.
+    ``False`` while a redirect is pending or dropped unread; ``"sent"`` once drained into the turn's
+    messages; ``"unconfirmed"`` when dispatched natively to Codex (never promoted by a fallback model
+    response that did not carry the text); ``"answered"`` once a model response came back after a
+    transcript drain (``note_model_response``). ``withdraw_steer`` pops each ticket once."""
     return vars(agent).setdefault("_steer_ticket_fates", {})
 
 
-_SENT, _ANSWERED = "sent", "answered"
-
-
-def _steer_evidence(agent) -> dict:
-    """``{ticket: "sent" | "answered"}`` for each ticketed steer a drain handed to the turn: ``sent`` at the
-    drain, ``answered`` once a model response came back (``note_model_response``). Drains and responses
-    both run on the turn loop thread, so a response noted after a drain is from a request carrying it.
-    Kept with ``_steer_fates`` and settled with it."""
-    return vars(agent).setdefault("_steer_ticket_evidence", {})
+_SENT, _UNCONFIRMED, _ANSWERED = "sent", "unconfirmed", "answered"
+_EVIDENCE_BY_STATE = {
+    _ANSWERED: "consumed",
+    _SENT: "needs_confirmation",
+    _UNCONFIRMED: "needs_confirmation",
+}
 
 
 def note_model_response(agent) -> None:
     """The response boundary: a model response returned, so every steer sent so far was read."""
     with _ic_lock(agent, "_pending_steer_lock"):
-        evidence = _steer_evidence(agent)
-        for ticket, state in evidence.items():
+        fates = _steer_fates(agent)
+        for ticket, state in fates.items():
             if state == _SENT:
-                evidence[ticket] = _ANSWERED
+                fates[ticket] = _ANSWERED
 
 
 def _undispatched_steer_rows(agent) -> list:
     """``[(row, parts)]``: transcript rows built from a drain that carried a ticketed steer, appended to
     ``messages`` but not yet carried by a dispatched model request (``note_model_dispatch`` clears it)."""
     return vars(agent).setdefault("_steer_undispatched_rows", [])
+
+
+def _is_row_unpersisted(row: dict) -> bool:
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    return not row.get(_DB_PERSISTED_MARKER)
+
+
+def reconcile_steer_tickets(agent) -> dict:
+    """``{ticket: state}`` for each ticketed steer the turn still owns: ``pending`` while buffered,
+    dropped unread, or staged in an unpersisted undispatched row; ``consumed`` when a model response
+    came back after it was sent; ``needs_confirmation`` when sent with no response yet; ``unknown``
+    when delivered with no evidence recorded."""
+    states = {}
+    with _ic_lock(agent, "_pending_redirect_lock"):
+        for part in vars(agent).get("_pending_redirect_parts") or ():
+            if part.ticket is not None:
+                states[part.ticket] = "pending"
+    with _ic_lock(agent, "_pending_steer_lock"):
+        for part in _steer_parts(agent):
+            if part.ticket is not None:
+                states[part.ticket] = "pending"
+        for row, parts in _undispatched_steer_rows(agent):
+            if _is_row_unpersisted(row):
+                for part in parts:
+                    if part.ticket is not None:
+                        states[part.ticket] = "pending"
+        fates = dict(_steer_fates(agent))
+    evidence = getattr(agent, "steer_evidence", None)
+    for ticket, state in fates.items():
+        if ticket in states:
+            continue
+        if state is False:
+            states[ticket] = "pending"
+        else:
+            mapped = _EVIDENCE_BY_STATE.get(state)
+            if mapped is None and callable(evidence):
+                mapped = evidence(ticket)
+            states[ticket] = mapped or "unknown"
+    return states
 
 
 def stage_steer_row(agent, steer_text: str, row: dict) -> None:
@@ -245,20 +284,17 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
     buffer, tickets unread, so the owner's settlement returns each transfer to its queue place and it runs
     once. A row already persisted stays (its text is in the transcript; re-running it would duplicate it).
     Returns the number of rows taken back."""
-    from agent.context_compressor import _DB_PERSISTED_MARKER
-
     taken = 0
     with _ic_lock(agent, "_pending_steer_lock"):
         staged = _undispatched_steer_rows(agent)
         restored: list = []
         for row, parts in staged:
             index = next((i for i, m in enumerate(messages) if m is row), None)
-            if index is None or row.get(_DB_PERSISTED_MARKER):
+            if index is None or not _is_row_unpersisted(row):
                 continue
             del messages[index]
             for part in parts:
                 _steer_fates(agent).pop(part.ticket, None)
-                _steer_evidence(agent).pop(part.ticket, None)
             restored.extend(parts)
             taken += 1
         staged.clear()
@@ -276,7 +312,6 @@ def requeue_drained_steer(agent, steer_text: str) -> None:
             parts = [SteerPart(None, steer_text)]
         for part in parts:
             _steer_fates(agent).pop(part.ticket, None)
-            _steer_evidence(agent).pop(part.ticket, None)
         _set_steer_parts(agent, _steer_parts(agent) + parts)
 
 
@@ -499,6 +534,8 @@ class InterruptControlMixin:
             _clear_interrupt_signals(self)
             if user_stop:
                 _drop_pending_steers(self)
+        with _ic_lock(self, "_pending_steer_lock"):
+            _undispatched_steer_rows(self).clear()
         return TurnEndSettlement(leftover, user_stop)
 
     def steer(self, text: str, *, ticket=None, voice: Optional[str] = None) -> bool:
@@ -529,14 +566,30 @@ class InterruptControlMixin:
             with _ic_lock(self, "_pending_redirect_lock"):
                 if self._interrupt_requested:
                     return False
+                if ticket is not None:
+                    with _ic_lock(self, "_pending_steer_lock"):
+                        _steer_fates(self)[ticket] = _UNCONFIRMED
             try:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
                     self._turn_user_intervened = True
-                return accepted
-            except Exception:
+                    return True
+            except Exception as exc:
+                from agent.transports.codex_app_server import CodexAppServerTransportError
+                if isinstance(exc, TimeoutError) or (
+                    isinstance(exc, CodexAppServerTransportError) and exc.post_dispatch
+                ):
+                    # Request was dispatched to Codex and its acknowledgement timed out or the
+                    # transport closed after write: delivery is ambiguous, so keep conservative
+                    # evidence and never fall back to replay.
+                    self._turn_user_intervened = True
+                    logger.debug("Codex app-server turn/steer outcome ambiguous; keeping ticket unconfirmed", exc_info=True)
+                    return True
                 logger.debug("Codex app-server turn/steer failed", exc_info=True)
-                return False
+            if ticket is not None:
+                with _ic_lock(self, "_pending_steer_lock"):
+                    _steer_fates(self).pop(ticket, None)
+            return False
 
         # Never kill a tool to deliver guidance; the steer drain puts it on the final tool result.
         # A foreground terminal command would park that delivery until it exits (a 5-minute
@@ -602,7 +655,7 @@ class InterruptControlMixin:
                 with _ic_lock(self, "_pending_steer_lock"):
                     for part in parts:
                         if part.ticket is not None:
-                            _steer_fates(self)[part.ticket] = True
+                            _steer_fates(self)[part.ticket] = _SENT
             self._redirect_last_drain_voices = [part.voice for part in parts]
         return text
 
@@ -614,8 +667,7 @@ class InterruptControlMixin:
             _set_steer_parts(self, [])
             for part in parts:
                 if part.ticket is not None:
-                    _steer_fates(self)[part.ticket] = True
-                    _steer_evidence(self)[part.ticket] = _SENT  # answered at the next model response
+                    _steer_fates(self)[part.ticket] = _SENT  # answered at the next model response
             self._steer_last_drain = (text, parts)  # requeue_drained_steer restores its tickets
         return text
 
@@ -635,8 +687,8 @@ class InterruptControlMixin:
         sent), ``needs_confirmation`` (sent, no response yet); None while buffered or unknown. Read by the
         settlement before ``withdraw_steer`` drops it."""
         with _ic_lock(self, "_pending_steer_lock"):
-            state = _steer_evidence(self).get(ticket)
-        return {_ANSWERED: "consumed", _SENT: "needs_confirmation"}.get(state)
+            state = _steer_fates(self).get(ticket)
+        return _EVIDENCE_BY_STATE.get(state)
 
     def withdraw_steer(self, ticket) -> bool:
         """Settle one ``steer(text, ticket=...)`` by identity (the gateway's transfer of a queued prompt):
@@ -660,7 +712,6 @@ class InterruptControlMixin:
             parts = _steer_parts(self)
             kept = [part for part in parts if part.ticket != ticket]
             consumed = _steer_fates(self).pop(ticket, True)
-            _steer_evidence(self).pop(ticket, None)
             if len(kept) == len(parts):
                 return consumed is False
             _set_steer_parts(self, kept)
