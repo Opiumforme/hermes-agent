@@ -39,7 +39,35 @@ def capabilities(family_id: str) -> dict[str, Any]:
     caps: dict[str, Any] = {"model_options": props} if props else {}
     if family_id == "flux-3":
         caps.update(description_notes=["For keyframes pair reference_image_urls with model_options.frame_indices."])
+    if family_id == "muse-video-2":
+        caps.update(description_notes=[
+            "To edit or restyle a clip, or swap an object or person in it, put the clip first in reference_video_urls and describe "
+            "the change, e.g. 'Replace the mug in @Video1 with @Image1'. @Image1, @Video1 and @Audio1 number each reference list in order.",
+            "Reference clips: at least 4 s each, 30 s in all, billed on top of the output. Set duration to the length you want: omitted means 5 s, not the clip's length.",
+            "reference_audio_urls guide voice or music, alone or with other references (first 30 s of each)."])
     return caps
+
+
+def strict_error(family_id: str, family: dict[str, Any], modality: str, *, prompt: str, duration: Any, aspect_ratio: str | None,
+                 resolution: str | None, negative_prompt: str | None, audio: bool | None, seed: int | None) -> str | None:
+    """Why a ``strict`` family cannot run these settings exactly as given (None when it can, or the family is not strict)."""
+    if not family.get("strict"):
+        return None
+    lo, hi = family["durations"]
+    limit = family["prompt_limits"][modality]
+    if duration is not None and (type(duration) is not int or not lo <= duration <= hi):
+        return f"{family_id} takes a whole-second duration from {lo} to {hi}, not {duration!r}."
+    for name, value in (("resolution", resolution), ("aspect_ratio", aspect_ratio)):
+        if value and value not in family[f"{name}s"]:
+            return f"{family_id} takes {name} {', '.join(family[f'{name}s'])}, not {value!r}."
+    unsupported = [name for name, given in (("seed", seed is not None), ("negative_prompt", negative_prompt)) if given]
+    if unsupported:
+        return f"{family_id} does not take {' or '.join(unsupported)}. Leave it out."
+    if audio is False:
+        return f"{family_id} always generates audio and cannot turn it off. Leave audio out."
+    if len(prompt) > limit:
+        return f"{family_id} takes a prompt of at most {limit} characters here; this one has {len(prompt)}."
+    return None
 
 
 def _validate_frames(indices: Any, refs: dict, duration: int | None) -> None:

@@ -35,7 +35,9 @@ logger = logging.getLogger(__name__)
 # `generate_audio` and maps it), resolution_aliases (tool value → endpoint enum), static_payload (always required), direct_static_payload
 # (required by FAL but filled by the managed gateway, which refuses it from callers), end_image (i2v takes an optional `end_image_url`),
 # end_image_key (direct-FAL end-frame key when not `end_image_url`; managed always sends `end_image_url`), text_drop_keys (t2v endpoint
-# rejects), camera_param_key + camera_motions (an optional camera-move enum, sent under that key).
+# rejects), camera_param_key + camera_motions (an optional camera-move enum, sent under that key), aspect_follows_input (an omitted
+# aspect_ratio stays omitted beside a start image or source clip, so the endpoint matches its framing), strict (a setting the endpoint
+# cannot honour is refused by ``controls.strict_error`` instead of clamped or dropped) + prompt_limits (characters per modality).
 # Media inputs (``media_ops``): video_input (edit a source clip via ``video_url``), audio_input (speech-driven avatar via ``audio_url``);
 # upscale=False hides the SeedVR pass for families whose output the managed upscaler can't bound.
 def _family(display: str, speed: str, tier: str, strengths: str, text: Optional[str], image: Optional[str], **caps: Any) -> dict[str, Any]:
@@ -258,6 +260,12 @@ FAL_FAMILIES: dict[str, dict[str, Any]] = {
                                duration_int=True, audio_param_key="audio", aspect_ratios=_SIX_ASPECTS, resolutions=("480p", "720p", "1080p", "4k"),
                                resolution_aliases={"2160p": "4k"},
                                durations=(2, 45), audio=True, end_image=True),
+    # Muse Video 2 (Meta, Dec 2026): 720p only, integer duration 4-30 (endpoint default 5), audio always on, and no `seed`,
+    # `negative_prompt`, end frame or audio toggle on any endpoint. Reference and source-clip jobs: references.REFERENCE_SPECS.
+    "muse-video-2": _family("Muse Video 2 (Meta)", "~60-180s", "premium", "Meta. Dialogue and sound, 4-30s at 720p, clip edits and swaps, mixed references.",
+                            "meta/muse-video-2/text-to-video", "meta/muse-video-2/image-to-video", duration_int=True, aspect_ratios=_SIX_ASPECTS,
+                            resolutions=("720p",), durations=(4, 30), audio_native=True, aspect_follows_input=True, strict=True,
+                            prompt_limits={"image": 31964, "text": 32000, "reference": 32000}),
     # Talking avatar only: image + speech in, no text/image-to-video endpoint. Length follows `duration` (num_frames), not the audio.
     "infinitalk": _family("Infinitalk (talking avatar)", "~60-180s", "cheap", "Lip-synced talking avatar from a face image and a speech clip, 2-28s.",
                           None, None, resolutions=("480p", "720p"), durations=(2, 28), seed=True, upscale=False, audio_input=media_ops.INFINITALK),
@@ -656,7 +664,7 @@ class FALVideoGenProvider(VideoGenProvider):
     def get_setup_schema(self) -> dict[str, Any]:
         return {"name": "FAL", "badge": "paid", "env_vars": [{"key": "FAL_KEY", "prompt": "FAL.ai API key", "url": "https://fal.ai/dashboard/keys"}],
                 "tag": "LTX 2.3/2.5, Pixverse, Seedance 2.0/2.5/Mini, Veo 3.1, MiniMax H3, FLUX 3, Kling 3.0/4K/O3, Wan 2.7/3.0, Happy Horse, Grok Imagine, "
-                       "Gemini Omni, Infinitalk — text-to-video, image-to-video, Grok clip edits & talking avatars"}
+                       "Gemini Omni, Muse Video 2, Infinitalk — text-to-video, image-to-video, Grok clip edits & talking avatars"}
 
     def capabilities(self) -> dict[str, Any]:
         # RESOLVED family's surface so the dynamic tool schema gates params on what the selected model honors; union fallback (never raises).
@@ -696,6 +704,7 @@ class FALVideoGenProvider(VideoGenProvider):
                     "supports_upscale": family.get("upscale", True),  # SeedVR chains for any family unless it opts out
                     "supports_end_image": _takes_end_image(family, managed=managed),
                     "camera_motions": list(family["camera_motions"] or []), **_reference_capabilities(family_id, family, managed=managed),
+                    **({"aspect_ratio_follows_input": True} if family.get("aspect_follows_input") else {}),
                     "accepts_local_image_paths": True, **media}  # generate() uploads (managed) or inlines (direct) local files itself
         spans = [m["durations"] for m in FAL_FAMILIES.values() if m["durations"]]
         motions = sorted({m for meta in FAL_FAMILIES.values() for m in meta["camera_motions"] or ()})
@@ -760,8 +769,12 @@ class FALVideoGenProvider(VideoGenProvider):
                          duration, aspect_ratio, resolution, negative_prompt, audio, seed, upscale, model_options, task_id):
         requested_resolution, requested_aspect = resolution, aspect_ratio
         resolution = resolution or "720p"
-        aspect_ratio = aspect_ratio or "16:9"
+        follows_input = family.get("aspect_follows_input") and (image_url_norm or refs.get("video"))
+        aspect_ratio = aspect_ratio or ("" if follows_input else "16:9")
         base_modality = "reference" if refs else "image" if image_url_norm else "text"
+        if issue := controls.strict_error(family_id, family, base_modality, prompt=prompt, duration=duration, aspect_ratio=requested_aspect,
+                                          resolution=requested_resolution, negative_prompt=negative_prompt, audio=audio, seed=seed):
+            return _fal_error(issue, "unsupported_setting", prompt, model=family_id)
         supplied = model_options or {}
         kplan, krefusal = kling.plan(family_id, {k: v for k, v in supplied.items() if k in kling.OPTION_KEYS},
                                      prompt=prompt, image_url=image_url_norm, end_image_url=end_image_norm, camera_motion=camera_norm,
@@ -785,7 +798,7 @@ class FALVideoGenProvider(VideoGenProvider):
             issue = references.control_error(family_id, seed, negative_prompt, resolution, duration)
             if issue:
                 return _fal_error(issue, "invalid_reference_control", prompt, model=family_id)
-        endpoint = references.REFERENCE_SPECS[family_id].endpoint if modality_used == "reference" else family[f"{modality_used}_endpoint"]
+        endpoint = references.endpoint_for(family_id, refs) if modality_used == "reference" else family[f"{modality_used}_endpoint"]
         if not endpoint:
             return _fal_error(_MODALITY_MISSING_MSG[modality_used].format(fid=family_id), "modality_unsupported", prompt, model=family_id)
         if not prompt and (kplan is None or kplan.needs_prompt):

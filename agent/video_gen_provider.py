@@ -66,7 +66,9 @@ class VideoGenProvider(CatalogProviderBase):
         schema) advertises model-specific options the tool nests under its ``model_options``
         object and passes to ``generate`` as a dict; ``model_options_media`` (reference list ->
         count) widens a reference list's bound when ``model_options.elements`` is given (element
-        media are named by index into the flat reference lists, so they stay on the guarded path)."""
+        media are named by index into the flat reference lists, so they stay on the guarded path).
+        Optional ``aspect_ratio_follows_input`` (bool): an omitted ``aspect_ratio`` reaches ``generate``
+        as omitted instead of 16:9, because the model matches the start image or source clip."""
         return {
             "modalities": ["text"], "aspect_ratios": list(COMMON_ASPECT_RATIOS),
             "resolutions": list(COMMON_RESOLUTIONS), "max_duration": 10, "min_duration": 1,

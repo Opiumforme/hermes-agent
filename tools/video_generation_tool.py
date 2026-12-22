@@ -318,6 +318,8 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
         for key in ("resolution", "aspect_ratio"):
             if not args.get(key):
                 optional.pop(key, None)  # let the provider distinguish omissions from conflicting explicit options
+    if caps.get("aspect_ratio_follows_input") and not args.get("aspect_ratio"):
+        optional.pop("aspect_ratio", None)  # omitted means "match the input", which a filled-in 16:9 would override
     if source_media:  # the validated values only: text/image-path defaults would change price or be refused
         optional = {}
 
@@ -576,6 +578,9 @@ def _build_dynamic_video_schema() -> dict[str, Any]:
         if caps.get(caps_key):
             param["enum"] = list(caps[caps_key])
         properties[key] = param
+    if caps.get("aspect_ratio_follows_input"):
+        properties["aspect_ratio"].pop("default", None)
+        properties["aspect_ratio"]["description"] = "Output aspect ratio. Omit to match the start image or source clip (otherwise 16:9)."
     _widen_resolution_for_media(properties["resolution"], caps)
     for flag, key, param in _CAPABILITY_PARAMS:
         if caps.get(flag):
